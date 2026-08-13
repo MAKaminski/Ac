@@ -1,0 +1,533 @@
+#!/usr/bin/env bash
+#
+# ace — control script for the ACEmulator server stack on macOS.
+#
+#   bin/ace doctor          check that this Mac can host the server
+#   bin/ace init            create .env and the runtime directories
+#   bin/ace dats <path>     import client dat files from an AC install
+#   bin/ace start|stop      run the stack
+#   bin/ace console         attach to the ACE server console
+#
+# Run `bin/ace help` for the full list.
+
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+
+# ─────────────────────────────────────────────────────────────── output ───
+if [[ -t 1 ]]; then
+  B=$'\033[1m'; DIM=$'\033[2m'; R=$'\033[31m'; G=$'\033[32m'; Y=$'\033[33m'; N=$'\033[0m'
+else
+  B=''; DIM=''; R=''; G=''; Y=''; N=''
+fi
+
+say()  { printf '%s\n' "$*"; }
+head_() { printf '\n%s%s%s\n' "$B" "$*" "$N"; }
+ok()   { printf '  %s✓%s %s\n' "$G" "$N" "$*"; }
+warn() { printf '  %s!%s %s\n' "$Y" "$N" "$*"; }
+bad()  { printf '  %s✗%s %s\n' "$R" "$N" "$*"; }
+die()  { printf '%serror:%s %s\n' "$R" "$N" "$*" >&2; exit 1; }
+
+# Required dat files, and the end-of-retail iteration ACE expects for each.
+# client_highres.dat is optional — the server runs fine without it.
+DAT_REQUIRED=(client_cell_1.dat client_portal.dat client_local_English.dat)
+DAT_OPTIONAL=(client_highres.dat)
+
+need_env() {
+  [[ -f "$ROOT/.env" ]] || die "no .env found — run 'bin/ace init' first"
+}
+
+# Read one value out of .env without sourcing it.
+env_get() {
+  local key="$1"
+  sed -n "s/^${key}=//p" "$ROOT/.env" | tail -n1
+}
+
+compose() {
+  need_env
+  docker compose "$@"
+}
+
+require_docker() {
+  command -v docker >/dev/null 2>&1 \
+    || die "docker not found. Install Docker Desktop: https://www.docker.com/products/docker-desktop/"
+  docker info >/dev/null 2>&1 \
+    || die "the Docker daemon is not responding. Start Docker Desktop and try again."
+  docker compose version >/dev/null 2>&1 \
+    || die "'docker compose' (v2) is unavailable. Update Docker Desktop."
+}
+
+# Alphanumeric only: these end up in a MySQL connection string and in Config.js,
+# so punctuation buys nothing but quoting bugs.
+gen_password() {
+  local pw
+  pw="$(openssl rand -hex 16 2>/dev/null || true)"
+  if [[ -z "$pw" ]]; then
+    # `cut` drains its input, so no SIGPIPE — unlike `head -c` under pipefail.
+    pw="$(dd if=/dev/urandom bs=512 count=1 2>/dev/null | LC_ALL=C tr -dc 'A-Za-z0-9' | cut -c1-32)"
+  fi
+  [[ -n "$pw" ]] || die "could not generate a password"
+  printf '%s' "$pw"
+}
+
+lan_ip() {
+  local ip=''
+  for iface in en0 en1 en2 en3; do
+    ip="$(ipconfig getifaddr "$iface" 2>/dev/null || true)"
+    [[ -n "$ip" ]] && { printf '%s' "$ip"; return; }
+  done
+  # Non-macOS fallback, so the script is still useful over SSH on Linux.
+  ip="$(hostname -I 2>/dev/null | awk '{print $1}')" || true
+  printf '%s' "${ip:-127.0.0.1}"
+}
+
+# ────────────────────────────────────────────────────────────── doctor ───
+cmd_doctor() {
+  local problems=0
+
+  head_ "Docker"
+  if ! command -v docker >/dev/null 2>&1; then
+    bad "docker is not installed — https://www.docker.com/products/docker-desktop/"
+    problems=$((problems + 1))
+  elif ! docker info >/dev/null 2>&1; then
+    bad "the Docker daemon is not running — open Docker Desktop"
+    problems=$((problems + 1))
+  else
+    ok "docker $(docker version --format '{{.Server.Version}}' 2>/dev/null || echo '?') is running"
+
+    local mem_bytes mem_gib
+    mem_bytes="$(docker info --format '{{.MemTotal}}' 2>/dev/null || echo 0)"
+    mem_gib=$(( mem_bytes / 1024 / 1024 / 1024 ))
+    if (( mem_gib >= 6 )); then
+      ok "Docker VM memory: ${mem_gib} GiB"
+    else
+      warn "Docker VM memory: ${mem_gib} GiB — raise to at least 6 GiB in"
+      say  "    Docker Desktop → Settings → Resources. The world database import"
+      say  "    is the memory-hungry step and will be killed below ~4 GiB."
+      problems=$((problems + 1))
+    fi
+  fi
+
+  head_ "Host"
+  local arch; arch="$(uname -m)"
+  case "$arch" in
+    arm64)  ok "Apple Silicon ($arch) — both images run natively, no emulation" ;;
+    x86_64) ok "Intel ($arch)" ;;
+    *)      warn "unrecognised architecture: $arch" ;;
+  esac
+
+  local avail_gb
+  avail_gb="$(df -k "$ROOT" | awk 'NR==2 {print int($4/1048576)}')"
+  if (( avail_gb >= 25 )); then
+    ok "free disk: ${avail_gb} GiB"
+  else
+    warn "free disk: ${avail_gb} GiB — budget ~25 GiB (dat files 2.6, world DB ~8, images ~2)"
+    problems=$((problems + 1))
+  fi
+
+  head_ "Configuration"
+  if [[ -f "$ROOT/.env" ]]; then
+    ok ".env exists"
+    if grep -q 'CHANGEME_' "$ROOT/.env"; then
+      bad ".env still has placeholder passwords — run 'bin/ace init' or edit it"
+      problems=$((problems + 1))
+    else
+      ok "database passwords have been set"
+    fi
+  else
+    bad "no .env — run 'bin/ace init'"
+    problems=$((problems + 1))
+  fi
+
+  head_ "Client dat files"
+  local missing=0
+  for f in "${DAT_REQUIRED[@]}"; do
+    if [[ -f "$ROOT/Dats/$f" ]]; then
+      ok "$f ($(du -h "$ROOT/Dats/$f" | cut -f1))"
+    else
+      bad "$f is missing (required)"
+      missing=$((missing + 1))
+    fi
+  done
+  for f in "${DAT_OPTIONAL[@]}"; do
+    if [[ -f "$ROOT/Dats/$f" ]]; then
+      ok "$f ($(du -h "$ROOT/Dats/$f" | cut -f1)) — optional"
+    else
+      warn "$f is missing — optional, the server runs without it"
+    fi
+  done
+  if (( missing > 0 )); then
+    say "    Copy them from an Asheron's Call client install:"
+    say "      bin/ace dats \"/path/to/Asheron's Call\""
+    problems=$((problems + missing))
+  fi
+
+  head_ "Ports"
+  if ! command -v lsof >/dev/null 2>&1; then
+    warn "lsof not available — cannot check whether UDP 9000-9001 are free"
+  else
+  for p in 9000 9001; do
+    if lsof -nP -iUDP:"$p" >/dev/null 2>&1; then
+      if docker ps --format '{{.Names}}' 2>/dev/null | grep -qx 'ace-server'; then
+        ok "UDP $p is held by the running ace-server"
+      else
+        warn "UDP $p is already in use by something else"
+        problems=$((problems + 1))
+      fi
+    else
+      ok "UDP $p is free"
+    fi
+  done
+  fi
+
+  head_ "Result"
+  if (( problems == 0 )); then
+    ok "ready — run 'bin/ace start'"
+  else
+    say "  ${Y}${problems} item(s) need attention${N} — see above, then re-run 'bin/ace doctor'"
+    return 1
+  fi
+}
+
+# ──────────────────────────────────────────────────────────────── init ───
+cmd_init() {
+  head_ "Creating runtime directories"
+  for d in Config Content Dats Logs Mods backups; do
+    mkdir -p "$ROOT/$d"
+    ok "$d/"
+  done
+
+  head_ "Configuration"
+  if [[ -f "$ROOT/.env" ]]; then
+    warn ".env already exists — leaving it alone"
+  else
+    cp "$ROOT/.env.example" "$ROOT/.env"
+
+    local root_pw ace_pw
+    root_pw="$(gen_password)"
+    ace_pw="$(gen_password)"
+
+    # BSD sed (macOS) needs an explicit backup suffix for -i.
+    sed -i.bak "s/CHANGEME_ROOT_PASSWORD/${root_pw}/; s/CHANGEME_ACE_PASSWORD/${ace_pw}/" "$ROOT/.env"
+    rm -f "$ROOT/.env.bak"
+    chmod 600 "$ROOT/.env"
+    ok ".env created with generated database passwords"
+  fi
+
+  head_ "Next"
+  say "  1. Put the client dat files in place:  bin/ace dats /path/to/client"
+  say "  2. Check the machine is ready:         bin/ace doctor"
+  say "  3. Start the server:                   bin/ace start"
+}
+
+# ──────────────────────────────────────────────────────────────── dats ───
+cmd_dats() {
+  local src="${1:-}"
+  [[ -n "$src" ]] || die "usage: bin/ace dats /path/to/asherons-call-client"
+  [[ -d "$src" ]] || die "not a directory: $src"
+
+  mkdir -p "$ROOT/Dats"
+
+  # Some client installs keep the dats one level down.
+  if [[ ! -f "$src/client_portal.dat" && -f "$src/Dats/client_portal.dat" ]]; then
+    src="$src/Dats"
+  fi
+
+  head_ "Importing dat files from $src"
+  local copied=0
+  for f in "${DAT_REQUIRED[@]}" "${DAT_OPTIONAL[@]}"; do
+    if [[ -f "$src/$f" ]]; then
+      say "  copying $f ($(du -h "$src/$f" | cut -f1)) ..."
+      cp "$src/$f" "$ROOT/Dats/$f"
+      ok "$f"
+      copied=$((copied + 1))
+    fi
+  done
+
+  (( copied > 0 )) || die "found no dat files in $src"
+
+  head_ "Verifying"
+  local missing=0
+  for f in "${DAT_REQUIRED[@]}"; do
+    [[ -f "$ROOT/Dats/$f" ]] || { bad "$f is still missing"; missing=$((missing + 1)); }
+  done
+  if (( missing == 0 )); then
+    ok "all required dat files are present"
+  else
+    return 1
+  fi
+}
+
+# ─────────────────────────────────────────────────────────────── start ───
+cmd_start() {
+  require_docker
+  need_env
+
+  local missing=0
+  for f in "${DAT_REQUIRED[@]}"; do
+    [[ -f "$ROOT/Dats/$f" ]] || missing=$((missing + 1))
+  done
+  (( missing == 0 )) || die "missing $missing required dat file(s) — run 'bin/ace doctor'"
+
+  local first_run=0
+  [[ -f "$ROOT/Config/Config.js" ]] || first_run=1
+
+  head_ "Starting ACEmulator"
+  compose up -d
+
+  if (( first_run == 1 )); then
+    say ""
+    say "  ${B}First boot.${N} ACE is now creating the databases and downloading the"
+    say "  world database (~1 GB compressed). Expect ${B}15–40 minutes${N} before the"
+    say "  server accepts logins — it is not hung."
+    say ""
+    say "  Watch it work:   ${DIM}bin/ace logs -f${N}"
+  else
+    say ""
+    say "  Watch startup:   ${DIM}bin/ace logs -f${N}"
+  fi
+  say "  Connect on LAN:  ${DIM}$(lan_ip):9000${N}"
+}
+
+cmd_stop() {
+  require_docker
+  head_ "Stopping ACEmulator"
+  # A plain stop lets ACE flush the shard database cleanly. Give it room.
+  compose stop -t 120
+  ok "stopped (data is preserved — 'bin/ace start' picks up where it left off)"
+}
+
+cmd_restart() { cmd_stop; cmd_start; }
+
+cmd_status() {
+  require_docker
+  head_ "Containers"
+  compose ps
+  head_ "Connection"
+  say "  LAN address for the AC client:  ${B}$(lan_ip):9000${N}"
+  if [[ -f "$ROOT/Config/Config.js" ]]; then
+    ok "Config/Config.js exists (first-run setup has completed)"
+  else
+    warn "Config/Config.js not written yet — first-run setup is still going"
+  fi
+}
+
+cmd_logs() {
+  require_docker
+  if [[ $# -eq 0 ]]; then
+    compose logs --tail 200 ace-server
+  else
+    compose logs --tail 200 "$@" ace-server
+  fi
+}
+
+cmd_console() {
+  require_docker
+  docker ps --format '{{.Names}}' | grep -qx 'ace-server' \
+    || die "ace-server is not running — 'bin/ace start' first"
+
+  head_ "Attaching to the ACE server console"
+  say "  Type ACE console commands, e.g.  ${DIM}accountcreate myname mypassword 5${N}"
+  say "  Detach without stopping the server: ${B}Ctrl-P Ctrl-Q${N}"
+  say "  (Ctrl-C would shut the server down.)"
+  say ""
+  docker attach ace-server
+}
+
+# Fire a single console command at the running server without attaching.
+# The server's stdin stays open (stdin_open in compose), so writing to it from
+# a sidecar exec is enough. Output lands in the log, not here.
+cmd_cmd() {
+  require_docker
+  [[ $# -gt 0 ]] || die "usage: bin/ace cmd \"<ace console command>\""
+  local line="$*"
+
+  if docker exec ace-server sh -c "printf '%s\n' \"\$1\" > /proc/1/fd/0" _ "$line" 2>/dev/null; then
+    ok "sent: $line"
+    say "  Output appears in the server log: ${DIM}bin/ace logs${N}"
+  else
+    warn "could not write to the server console"
+    say  "  Use the interactive console instead: ${DIM}bin/ace console${N}"
+    return 1
+  fi
+}
+
+cmd_account() {
+  local user="${1:-}" pass="${2:-}" level="${3:-5}"
+  [[ -n "$user" && -n "$pass" ]] || die "usage: bin/ace account <username> <password> [accesslevel 0-5]"
+  cmd_cmd "accountcreate $user $pass $level"
+}
+
+cmd_sql() {
+  require_docker
+  need_env
+  local pw; pw="$(env_get MYSQL_ROOT_PASSWORD)"
+  # Only ask for a TTY when we have one, so `ace sql -e "..." | grep` works.
+  local flags=(-i)
+  [[ -t 0 && -t 1 ]] && flags=(-it)
+  docker exec "${flags[@]}" ace-db mysql -uroot -p"$pw" "$@"
+}
+
+# ────────────────────────────────────────────────────────────── backup ───
+cmd_backup() {
+  require_docker
+  need_env
+  mkdir -p "$ROOT/backups"
+
+  local dbs=(ace_auth ace_shard)
+  if [[ "${1:-}" == "--with-world" ]]; then
+    # The world database is a reproducible download; only worth capturing if you
+    # have applied local content customisations to it.
+    dbs+=(ace_world)
+  fi
+
+  local pw stamp out
+  pw="$(env_get MYSQL_ROOT_PASSWORD)"
+  stamp="$(date +%Y%m%d-%H%M%S)"
+  out="$ROOT/backups/ace-${stamp}.sql.gz"
+
+  head_ "Backing up: ${dbs[*]}"
+  # pipefail means a failed mysqldump fails the pipeline; don't leave the
+  # truncated result sitting in backups/ looking like a usable dump.
+  if ! docker exec ace-db mysqldump -uroot -p"$pw" \
+       --single-transaction --routines --triggers --events \
+       --databases "${dbs[@]}" | gzip > "$out"; then
+    rm -f "$out"
+    die "backup failed — is ace-db running? ('bin/ace status')"
+  fi
+
+  ok "$out ($(du -h "$out" | cut -f1))"
+}
+
+cmd_restore() {
+  require_docker
+  need_env
+  local file="${1:-}"
+  [[ -n "$file" ]] || die "usage: bin/ace restore backups/ace-YYYYMMDD-HHMMSS.sql.gz"
+  [[ -f "$file" ]] || die "no such file: $file"
+
+  say "${Y}This overwrites the databases contained in $file.${N}"
+  read -r -p "Type 'yes' to continue: " confirm
+  [[ "$confirm" == "yes" ]] || die "aborted"
+
+  local pw; pw="$(env_get MYSQL_ROOT_PASSWORD)"
+  head_ "Restoring $file"
+  gunzip -c "$file" | docker exec -i ace-db mysql -uroot -p"$pw"
+  ok "restored — restart the server: bin/ace restart"
+}
+
+# ────────────────────────────────────────────────────────────── update ───
+cmd_update() {
+  require_docker
+  head_ "Pulling the latest ACE image"
+  compose pull
+  head_ "Recreating containers"
+  compose up -d
+  ok "updated — 'bin/ace logs -f' to watch it come back"
+  say "  ACE applies any new database migrations itself on startup."
+}
+
+# Clone upstream ACE, for reading the source or building the image locally.
+cmd_source() {
+  head_ "Fetching ACEmulator/ACE into vendor/ACE"
+  if [[ -d "$ROOT/vendor/ACE/.git" ]]; then
+    git -C "$ROOT/vendor/ACE" pull --ff-only
+  else
+    mkdir -p "$ROOT/vendor"
+    git clone --depth 1 https://github.com/ACEmulator/ACE.git "$ROOT/vendor/ACE"
+  fi
+  ok "vendor/ACE"
+  say "  Build a local image from it:  bin/ace build"
+}
+
+cmd_build() {
+  require_docker
+  [[ -d "$ROOT/vendor/ACE" ]] || die "no vendor/ACE — run 'bin/ace source' first"
+  head_ "Building acemulator/ace:local from vendor/ACE"
+  docker build -t acemulator/ace:local "$ROOT/vendor/ACE"
+  ok "built acemulator/ace:local"
+  say "  Use it by setting ACE_IMAGE=acemulator/ace:local in .env, then 'bin/ace restart'"
+}
+
+cmd_destroy() {
+  require_docker
+  say "${R}This deletes the containers AND the database volume.${N}"
+  say "Characters, accounts and the world database are all lost."
+  say "Your dat files and .env are untouched."
+  read -r -p "Type 'destroy' to continue: " confirm
+  [[ "$confirm" == "destroy" ]] || die "aborted"
+  compose down -v
+  rm -f "$ROOT/Config/Config.js"
+  ok "destroyed — 'bin/ace start' will run first-time setup again"
+}
+
+# `launchd` entry point: bring the stack up, then hold a power-assertion so the
+# Mac does not sleep out from under the server. Runs in the foreground on
+# purpose, so launchd can supervise it.
+cmd_daemon() {
+  require_docker
+  compose up -d
+  exec /usr/bin/caffeinate -s
+}
+
+cmd_help() {
+  cat <<'EOF'
+ace — ACEmulator server control for macOS
+
+Setup
+  init                 Create .env (with generated passwords) and runtime dirs
+  dats <path>          Copy client dat files from an Asheron's Call install
+  doctor               Check Docker, memory, disk, dat files and ports
+
+Running
+  start                Start the database and server
+  stop                 Stop both, flushing the shard cleanly
+  restart              stop, then start
+  status               Container state and the address clients should use
+  logs [-f]            Server log (add -f to follow)
+  console              Attach to the interactive ACE console (detach: Ctrl-P Ctrl-Q)
+  cmd "<command>"      Send one console command without attaching
+  account <u> <p> [n]  Create an account; n is access level 0-5, default 5 (Admin)
+
+Data
+  sql [args]           Open a MySQL shell as root
+  backup [--with-world]  Dump ace_auth + ace_shard to backups/
+  restore <file>       Restore a dump made by `backup`
+
+Maintenance
+  update               Pull the latest ACE image and recreate containers
+  source               Clone ACEmulator/ACE into vendor/ for reading or building
+  build                Build acemulator/ace:local from vendor/ACE
+  destroy              Remove containers and wipe the database volume
+  daemon               Used by the launchd agent; not meant to be run by hand
+EOF
+}
+
+# ───────────────────────────────────────────────────────────── dispatch ───
+sub="${1:-help}"
+shift || true
+
+case "$sub" in
+  doctor)          cmd_doctor "$@" ;;
+  init)            cmd_init "$@" ;;
+  dats)            cmd_dats "$@" ;;
+  start|up)        cmd_start "$@" ;;
+  stop|down)       cmd_stop "$@" ;;
+  restart)         cmd_restart "$@" ;;
+  status|ps)       cmd_status "$@" ;;
+  logs)            cmd_logs "$@" ;;
+  console|attach)  cmd_console "$@" ;;
+  cmd)             cmd_cmd "$@" ;;
+  account)         cmd_account "$@" ;;
+  sql)             cmd_sql "$@" ;;
+  backup)          cmd_backup "$@" ;;
+  restore)         cmd_restore "$@" ;;
+  update)          cmd_update "$@" ;;
+  source)          cmd_source "$@" ;;
+  build)           cmd_build "$@" ;;
+  destroy)         cmd_destroy "$@" ;;
+  daemon)          cmd_daemon "$@" ;;
+  help|-h|--help)  cmd_help ;;
+  *)               printf 'unknown command: %s\n\n' "$sub" >&2; cmd_help >&2; exit 1 ;;
+esac

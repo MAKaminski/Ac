@@ -1,0 +1,75 @@
+####################################################################################
+# ACEmulator (Asheron's Call server) — macOS hosting stack
+#
+# Differences from the upstream ACEmulator/ACE compose file, all macOS-motivated:
+#   * MySQL data lives in a named volume, not a bind mount. Bind-mounted InnoDB
+#     files through the Docker Desktop file-sharing layer are dramatically slower
+#     and occasionally corrupt on unclean shutdown.
+#   * MySQL is tuned for a single-shard game server (binlog off, bigger packet
+#     limit for the world-database import).
+#   * The MySQL port is published on loopback only.
+#   * Pulls the prebuilt multi-arch image, so Apple Silicon runs arm64 natively
+#     with no Rosetta/QEMU emulation and no .NET SDK on the host.
+#
+# Use `bin/ace` rather than calling docker compose directly.
+####################################################################################
+
+name: ace
+
+services:
+  ace-db:
+    image: mysql:8.0
+    container_name: ace-db
+    env_file:
+      - .env
+    command:
+      # A single-node game shard has no use for a binary log, and turning it off
+      # removes the log_bin_trust_function_creators headache when the world
+      # database patches install triggers.
+      - --skip-log-bin
+      # The world database is imported as a handful of very large statements.
+      - --max-allowed-packet=512M
+      - --innodb-buffer-pool-size=${ACE_DB_BUFFER_POOL:-512M}
+      # Durability traded for write speed: the shard is backed up on a schedule,
+      # and losing <1s of writes on a power cut is acceptable here.
+      - --innodb-flush-log-at-trx-commit=2
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_general_ci
+    volumes:
+      - ace-db-data:/var/lib/mysql
+    ports:
+      - "${ACE_DB_BIND:-127.0.0.1}:${ACE_DB_PORT:-3306}:3306/tcp"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h localhost -u root -p\"$$MYSQL_ROOT_PASSWORD\" --silent"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 60s
+
+  ace-server:
+    image: ${ACE_IMAGE:-acemulator/ace:latest}
+    container_name: ace-server
+    depends_on:
+      ace-db:
+        condition: service_healthy
+    env_file:
+      - .env
+    volumes:
+      - ./Config:/ace/Config
+      - ./Content:/ace/Content
+      # The server only ever opens the dat files read-only.
+      - ./Dats:/ace/Dats:ro
+      - ./Logs:/ace/Logs
+      - ./Mods:/ace/Mods
+    ports:
+      # Asheron's Call uses UDP 9000 for login and 9001 for world traffic.
+      # The port is baked into Config.js, so it is not parameterised here —
+      # see docs/TROUBLESHOOTING.md if you need to move it.
+      - "9000-9001:9000-9001/udp"
+    # Keeps the ACE console usable via `bin/ace console`.
+    stdin_open: true
+    restart: unless-stopped
+
+volumes:
+  ace-db-data:

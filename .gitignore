@@ -1,0 +1,29 @@
+# Local configuration — contains database passwords
+.env
+
+# Client dat files (~2.6 GB, and not ours to redistribute)
+Dats/*
+!Dats/.gitkeep
+
+# Generated at first boot by the server
+Config/*
+!Config/.gitkeep
+
+# Runtime output
+Logs/
+backups/
+
+# World customisations and Harmony mods are per-server
+Content/*
+!Content/.gitkeep
+Mods/*
+!Mods/.gitkeep
+
+# Upstream ACE source, cloned on demand by `bin/ace source`
+vendor/
+
+# macOS
+.DS_Store
+._*
+.Spotlight-V100
+.Trashes

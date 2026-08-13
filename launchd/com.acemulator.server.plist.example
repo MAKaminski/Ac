@@ -1,0 +1,62 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  LaunchAgent: start the ACEmulator stack at login and keep the Mac awake.
+
+  Install (from the repo root):
+
+    mkdir -p ~/Library/LaunchAgents
+    sed "s|__ACE_ROOT__|$PWD|g" launchd/com.acemulator.server.plist.example \
+      > ~/Library/LaunchAgents/com.acemulator.server.plist
+    launchctl load ~/Library/LaunchAgents/com.acemulator.server.plist
+
+  Remove:
+
+    launchctl unload ~/Library/LaunchAgents/com.acemulator.server.plist
+
+  `bin/ace daemon` brings the containers up and then runs `caffeinate -s` in the
+  foreground, so launchd has a process to supervise and the Mac will not sleep
+  while on AC power. KeepAlive restarts it if that assertion is ever killed.
+
+  This is an Agent, not a Daemon: it runs at login, not at boot, and it needs
+  Docker Desktop running. Enable "Start Docker Desktop when you sign in" in
+  Docker's settings, and turn on automatic login if the server should recover
+  from a power cut without you.
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.acemulator.server</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>__ACE_ROOT__/bin/ace</string>
+        <string>daemon</string>
+    </array>
+
+    <key>WorkingDirectory</key>
+    <string>__ACE_ROOT__</string>
+
+    <key>RunAtLoad</key>
+    <true/>
+
+    <key>KeepAlive</key>
+    <true/>
+
+    <!-- Docker Desktop takes a while to accept connections after login. -->
+    <key>ThrottleInterval</key>
+    <integer>60</integer>
+
+    <key>StandardOutPath</key>
+    <string>__ACE_ROOT__/Logs/launchd.out.log</string>
+
+    <key>StandardErrorPath</key>
+    <string>__ACE_ROOT__/Logs/launchd.err.log</string>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    </dict>
+</dict>
+</plist>
